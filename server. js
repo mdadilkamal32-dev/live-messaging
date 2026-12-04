@@ -1,0 +1,125 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Room State: 8 Mic Seats aur Users list
+const TOTAL_SEATS = 8;
+let seats = Array(TOTAL_SEATS).fill(null); // null ya socket.id
+let users = {}; // { socketId: { id, name, seat, muted } }
+
+function broadcastRoomState() {
+  io.emit('room-state', { seats, users });
+}
+
+io.on('connection', (socket) => {
+  // 1. User room join karega
+  socket.on('join-room', (username) => {
+    const cleanName = (username || 'Guest').trim().slice(0, 20);
+    users[socket.id] = {
+      id: socket.id,
+      name: cleanName,
+      seat: null,
+      muted: false,
+    };
+
+    broadcastRoomState();
+    io.emit('system-msg', `${cleanName} ne room join kiya 👋`);
+    // Active speakers ko batao ki naya listener aaya hai
+    socket.broadcast.emit('user-joined', socket.id);
+  });
+
+  // 2. Mic seat par baithna
+  socket.on('take-seat', (seatIndex) => {
+    const user = users[socket.id];
+    if (!user || seatIndex < 0 || seatIndex >= TOTAL_SEATS) return;
+    if (seats[seatIndex] !== null) return; // Seat pehle se bhari hai
+
+    // Agar pehle kisi aur seat par tha toh use khali karo
+    if (user.seat !== null) {
+      seats[user.seat] = null;
+    }
+
+    seats[seatIndex] = socket.id;
+    user.seat = seatIndex;
+    user.muted = false;
+
+    broadcastRoomState();
+    io.emit('system-msg', `${user.name} Mic #${seatIndex + 1} par aaye 🎙️`);
+  });
+
+  // 3. Mic seat chhodna
+  socket.on('leave-seat', () => {
+    const user = users[socket.id];
+    if (!user || user.seat === null) return;
+
+    const oldSeat = user.seat;
+    seats[oldSeat] = null;
+    user.seat = null;
+    user.muted = false;
+
+    broadcastRoomState();
+    io.emit('speaker-stopped', socket.id);
+    io.emit('system-msg', `${user.name} ne Mic #${oldSeat + 1} chhoda`);
+  });
+
+  // 4. Mic Mute / Unmute toggle
+  socket.on('toggle-mute', () => {
+    const user = users[socket.id];
+    if (!user || user.seat === null) return;
+
+    user.muted = !user.muted;
+    broadcastRoomState();
+  });
+
+  // 5. Live Text Chat
+  socket.on('chat-message', (text) => {
+    const user = users[socket.id];
+    if (!user || !text.trim()) return;
+
+    io.emit('chat-message', {
+      sender: user.name,
+      seat: user.seat,
+      text: text.trim().slice(0, 200),
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    });
+  });
+
+  // 6. WebRTC Live Audio Signaling
+  socket.on('webrtc-offer', ({ to, offer }) => {
+    io.to(to).emit('webrtc-offer', { from: socket.id, offer });
+  });
+
+  socket.on('webrtc-answer', ({ to, answer }) => {
+    io.to(to).emit('webrtc-answer', { from: socket.id, answer });
+  });
+
+  socket.on('webrtc-ice', ({ to, candidate, role }) => {
+    io.to(to).emit('webrtc-ice', { from: socket.id, candidate, role });
+  });
+
+  // 7. User disconnect hone par cleanup
+  socket.on('disconnect', () => {
+    const user = users[socket.id];
+    if (user) {
+      if (user.seat !== null) {
+        seats[user.seat] = null;
+        io.emit('speaker-stopped', socket.id);
+      }
+      io.emit('system-msg', `${user.name} room se chale gaye`);
+      delete users[socket.id];
+      broadcastRoomState();
+    }
+  });
+});
+
+const PORT = 3000;
+server.listen(PORT, () => {
+  console.log(`Live Voice Room chal raha hai: http://localhost:${PORT}`);
+});
